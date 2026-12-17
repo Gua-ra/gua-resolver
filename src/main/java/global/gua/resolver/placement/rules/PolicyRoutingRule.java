@@ -9,6 +9,7 @@ import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
@@ -26,10 +27,6 @@ import global.gua.resolver.policy.RoutingPolicyVerifier;
 import global.gua.resolver.roster.RosterEntry;
 import global.gua.resolver.roster.RosterStore;
 
-/**
- * First-class signed policy routing. This rule is data-driven by a verified policy bundle and only targets
- * homeservers that are already active in the signed roster.
- */
 @Component
 @Order(50)
 public class PolicyRoutingRule implements PlacementRule {
@@ -37,7 +34,7 @@ public class PolicyRoutingRule implements PlacementRule {
     private final CompositeRoutingPolicyProvider policies;
     private final RosterStore rosterStore;
     private final RoutingPolicyVerifier verifier;
-    private final Clock clock = Clock.systemUTC();
+    private final Clock clock;
 
     // Keyed on the whole bundle, not its version, so a bundle changed at the same version has its delegate
     // signatures checked again. One volatile holder, so a reader never pairs one bundle with another's zones.
@@ -45,11 +42,18 @@ public class PolicyRoutingRule implements PlacementRule {
 
     private volatile VerifiedZoneCache zoneCache = new VerifiedZoneCache(null, Set.of());
 
+    @Autowired
     public PolicyRoutingRule(CompositeRoutingPolicyProvider policies, RosterStore rosterStore,
                              RoutingPolicyVerifier verifier) {
+        this(policies, rosterStore, verifier, Clock.systemUTC());
+    }
+
+    public PolicyRoutingRule(CompositeRoutingPolicyProvider policies, RosterStore rosterStore,
+                             RoutingPolicyVerifier verifier, Clock clock) {
         this.policies = policies;
         this.rosterStore = rosterStore;
         this.verifier = verifier;
+        this.clock = clock;
     }
 
     @Override
@@ -71,7 +75,6 @@ public class PolicyRoutingRule implements PlacementRule {
 
         return (policy.rules() == null ? java.util.List.<RoutingPolicyRule>of() : policy.rules()).stream()
                 .filter(RoutingPolicyRule::isEnabled)
-                // a rule only applies when its zone is delegate-signed and currently within its validity window
                 .filter(rule -> delegateVerified.contains(rule.delegatedZoneId()))
                 .filter(rule -> zoneActive(zones.get(rule.delegatedZoneId()), now))
                 .sorted(Comparator.comparingInt(RoutingPolicyRule::priority)
@@ -91,15 +94,8 @@ public class PolicyRoutingRule implements PlacementRule {
         return cached.zones();
     }
 
-    /** A delegated zone only routes while its signed validity window is open (defence against stale scope). */
     private static boolean zoneActive(DelegationZone zone, Instant now) {
-        if (zone == null) {
-            return false;
-        }
-        if (zone.notBefore() != null && zone.notBefore().isAfter(now)) {
-            return false;
-        }
-        return zone.expiresAt() == null || zone.expiresAt().isAfter(now);
+        return zone != null && zone.inEffectAt(now);
     }
 
     private Optional<PlacementDecision> decision(RoutingPolicyBundle policy, RoutingPolicyRule rule,
@@ -113,7 +109,7 @@ public class PolicyRoutingRule implements PlacementRule {
                 rule.effectiveAssignmentPolicy().name()));
     }
 
-    private static boolean matches(RoutingPolicyRule rule, PlacementContext context) {
+    public static boolean matches(RoutingPolicyRule rule, PlacementContext context) {
         return switch (rule.matchType()) {
             case PHONE_PREFIX -> context.e164Phone() != null
                     && context.e164Phone().startsWith(rule.matchValue());
